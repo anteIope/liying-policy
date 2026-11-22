@@ -3,7 +3,8 @@
 基于 RAG（检索增强生成）技术，修复版：
 1. 流式输出 + 会话缓存，显著加快响应
 2. 去掉脆弱的关键词白名单，改为语义相似度判断，任何问题都能正常提问
-3. 地图改为静态图 + URI 导航，去掉不稳定的 iframe 嵌套
+3. 恢复 3D 高德交互地图（搜索/标记/导航），修复容器尺寸适配
+4. 标签栏三等分居中；提问后自动滚动到最新回复
 """
 import os
 import glob
@@ -212,6 +213,31 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
+# ====== 标签栏样式：三等分 + 文字居中 ======
+st.markdown("""
+<style>
+  /* tab 列表平均分成三份 */
+  .stTabs [data-baseweb="tab-list"] {
+    display: flex;
+    width: 100%;
+  }
+  .stTabs [data-baseweb="tab-list"] > button,
+  .stTabs [role="tab"] {
+    flex: 1 1 0;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    text-align: center;
+    padding: 10px 4px;
+  }
+  .stTabs [data-baseweb="tab"] p {
+    text-align: center;
+    width: 100%;
+    margin: 0;
+  }
+</style>
+""", unsafe_allow_html=True)
+
 tab_intro, tab_qa, tab_map = st.tabs(["🏘️ 李营村简介", "💬 政策问答", "🗺️ 村地图导览"])
 
 # ====================================================================
@@ -312,6 +338,33 @@ with tab_qa:
 
         st.session_state.messages.append({"role": "assistant", "content": answer, "sources": sources})
 
+        # 回答落到 DOM 后，把主页面滚动到最底部，用户直接看到最新回复
+        st.components.v1.html(
+            """
+            <script>
+              (function () {
+                function scrollToBottom() {
+                  var w = window;
+                  // 逐层向上找能滚动的 window（组件 iframe -> 主 app iframe -> 顶层）
+                  for (var i = 0; i < 5 && w; i++) {
+                    try {
+                      var d = w.document;
+                      if (d && d.scrollingElement) {
+                        d.scrollingElement.scrollTop = d.scrollingElement.scrollHeight;
+                      }
+                      w.scrollTo(0, 999999);
+                    } catch (e) {}
+                    w = w.parent;
+                  }
+                }
+                // 流式内容渲染有延迟，多次滚动确保落在最后
+                [0, 120, 400, 900].forEach(function (ms) { setTimeout(scrollToBottom, ms); });
+              })();
+            </script>
+            """,
+            height=0,
+        )
+
     if st.session_state.messages and st.button("🗑️ 清空对话", type="secondary", use_container_width=True):
         st.session_state.messages = [{"role": "assistant", "content": f"对话已清空，有什么政策问题尽管问我！"}]
         st.cache_data.clear()
@@ -352,19 +405,155 @@ with tab_map:
     """, unsafe_allow_html=True)
 
     center_lng, center_lat = 112.1674, 33.0634
-    if AMAP_KEY:
-        markers = "|".join(f"mid,,A:{loc['lng']},{loc['lat']}" for loc in VILLAGE_LOCATIONS[:5])
-        static_url = (f"https://restapi.amap.com/v3/staticmap?location={center_lng},{center_lat}"
-                      f"&zoom=15&size=750*300&markers={markers}&key={AMAP_KEY}")
-        st.markdown(
-            f'<div style="text-align:center;"><img src="{static_url}" '
-            f'style="width:100%;max-width:750px;border-radius:14px;" '
-            f'alt="{VILLAGE_NAME}位置示意图"></div>',
-            unsafe_allow_html=True,
-        )
-        st.caption("若地图未显示，可点击下方导航按钮或使用高德地图搜索地点名称")
-    else:
-        st.info("📍 未配置地图服务密钥，已启用精简导览模式。点击下方地点卡片即可导航。")
+
+    # ----- 3D 高德交互地图（搜索 / 标记 / 信息窗 / 导航）-----
+    map_html = f"""
+    <!DOCTYPE html>
+    <html><head>
+    <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+    <style>
+      *{{margin:0;padding:0;box-sizing:border-box;}}
+      html,body{{width:100%;height:100%;background:transparent;font-family:sans-serif;}}
+      #map_container{{width:100%;height:100%;border-radius:14px;overflow:hidden;background:#e8e4dc;}}
+    </style>
+    </head><body>
+    <div id="search_box" style="position:absolute;top:12px;left:12px;right:12px;z-index:999;
+         display:flex;gap:6px;background:rgba(255,255,255,0.95);padding:6px 6px 6px 14px;
+         border-radius:24px;box-shadow:0 2px 10px rgba(0,0,0,0.15);backdrop-filter:blur(4px);">
+      <span style="font-size:18px;line-height:36px;">🔍</span>
+      <input id="search_input" type="text" placeholder="搜索目的地，如：村委会、卫生所..."
+             style="flex:1;border:none;outline:none;font-size:16px;background:transparent;
+                    padding:6px 0;line-height:24px;">
+      <button id="search_btn" style="background:#1a73e8;color:#fff;border:none;
+             padding:8px 22px;border-radius:20px;font-size:15px;font-weight:600;cursor:pointer;
+             white-space:nowrap;">搜索</button>
+    </div>
+    <div id="map_container" style="width:100%;height:100%;border-radius:14px;overflow:hidden;background:#e8e4dc;"></div>
+    <div id="map_error" style="display:none;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;color:#666;font-size:14px;padding:20px;z-index:999;">
+      ⚠️ 地图加载失败，请检查网络连接</div>
+    <script src="https://webapi.amap.com/maps?v=2.0&key={AMAP_KEY}"></script>
+    <script>
+    (function() {{
+        var errorDiv = document.getElementById('map_error');
+        function tryInit(times) {{
+            if (typeof AMap === 'undefined') {{
+                errorDiv.textContent = '地图API加载失败，请刷新页面';
+                errorDiv.style.display = 'block';
+                return;
+            }}
+            var container = document.getElementById('map_container');
+            if (!container || container.offsetHeight < 10) {{
+                if (times > 0) {{
+                    setTimeout(function(){{ tryInit(times - 1); }}, 100);
+                }} else {{
+                    errorDiv.textContent = '地图容器尺寸异常，请刷新页面';
+                    errorDiv.style.display = 'block';
+                }}
+                return;
+            }}
+            try {{
+                var locs = [
+                    {{"name":"李营村委会","desc":"村委办公地点，办理盖章、证明、申请等各类村级事务","lat":33.063842,"lng":112.165433,"icon":"🏛️"}},
+                    {{"name":"村卫生所","desc":"医保定点门诊，常见病诊疗、慢病取药","lat":33.062273,"lng":112.170341,"icon":"🏥"}},
+                    {{"name":"党群服务中心","desc":"党组织和党员活动阵地，提供党务、政务、便民服务","lat":33.063785,"lng":112.165412,"icon":"⭐"}},
+                    {{"name":"文化活动广场","desc":"村内活动集会场地，政策宣传公示栏所在地","lat":33.063978,"lng":112.165749,"icon":"🏟️"}},
+                    {{"name":"便民快递超市","desc":"快递代收代寄，日常生活用品购买","lat":33.063321,"lng":112.169944,"icon":"🏪"}},
+                ];
+                var map = new AMap.Map('map_container', {{
+                    zoom: 16,
+                    center: [{center_lng}, {center_lat}],
+                    viewMode: '3D',
+                    pitch: 55,
+                    rotation: -15,
+                    showIndoorMap: false,
+                }});
+                AMap.plugin(['AMap.ToolBar', 'AMap.Scale', 'AMap.Geolocation'], function() {{
+                    map.addControl(new AMap.ToolBar({{position:'RT'}}));
+                    map.addControl(new AMap.Scale());
+                    var geolocation = new AMap.Geolocation({{
+                        enableHighAccuracy: true,
+                        timeout: 10000,
+                        buttonPosition: 'RB',
+                        showButton: true,
+                        buttonOffset: new AMap.Pixel(10, 20),
+                        zoomToAccuracy: true,
+                    }});
+                    map.addControl(geolocation);
+                }});
+                locs.forEach(function(loc) {{
+                    var marker = new AMap.Marker({{
+                        position: [loc.lng, loc.lat],
+                        title: loc.name,
+                        label: {{
+                            content: '<div style="background:#1a73e8;color:#fff;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,0.2);">'+loc.name+'</div>',
+                            direction: 'top',
+                            offset: new AMap.Pixel(0, -6),
+                        }},
+                    }});
+                    marker.on('click', function() {{
+                        var navUrl = 'https://uri.amap.com/navigation?from={center_lng},{center_lat},'+encodeURIComponent('{VILLAGE_NAME}')+'&to='+loc.lng+','+loc.lat+','+encodeURIComponent(loc.name)+'&mode=car&coordinate=gaode';
+                        var info = new AMap.InfoWindow({{
+                            content: '<div style="padding:10px;font-size:14px;line-height:1.6;max-width:220px;">'+
+                                '<div style="font-size:18px;font-weight:700;color:#222;margin-bottom:4px;">'+loc.name+'</div>'+
+                                '<div style="color:#666;font-size:13px;margin-bottom:10px;">'+loc.desc+'</div>'+
+                                '<a href="'+navUrl+'" target="_blank" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;cursor:pointer;">📍 导航到这里</a>'+
+                                '</div>',
+                            offset: new AMap.Pixel(0, -28),
+                        }});
+                        info.open(map, marker.getPosition());
+                    }});
+                    map.add(marker);
+                }});
+                // 容器尺寸就绪后强制重绘，修复 iframe 内高度异常
+                function resizeMap() {{ try {{ map.resize(); }} catch (e) {{}} }}
+                setTimeout(resizeMap, 100);
+                setTimeout(resizeMap, 800);
+                window.addEventListener("resize", resizeMap);
+                // 搜索功能
+                var searchInput = document.getElementById('search_input');
+                var searchBtn = document.getElementById('search_btn');
+                function doSearch() {{
+                    var keyword = searchInput.value.trim();
+                    if (!keyword) return;
+                    var matched = null;
+                    for (var i = 0; i < locs.length; i++) {{
+                        if (locs[i].name.indexOf(keyword) > -1 || locs[i].desc.indexOf(keyword) > -1) {{
+                            matched = locs[i];
+                            break;
+                        }}
+                    }}
+                    if (matched) {{
+                        map.setCenter([matched.lng, matched.lat]);
+                        map.setZoom(18);
+                        return;
+                    }}
+                    AMap.plugin('AMap.Geocoder', function() {{
+                        var geocoder = new AMap.Geocoder({{city:'镇平县',radius:1000}});
+                        geocoder.getLocation(keyword, function(status, result) {{
+                            if (status === 'complete' && result.geocodes.length) {{
+                                var lnglat = result.geocodes[0].getLocation();
+                                map.setCenter(lnglat);
+                                map.setZoom(17);
+                                new AMap.Marker({{position:lnglat,title:keyword}});
+                            }} else {{
+                                alert('未找到 "'+keyword+'" 相关位置');
+                            }}
+                        }});
+                    }});
+                }}
+                searchBtn.addEventListener('click', doSearch);
+                searchInput.addEventListener('keydown', function(e) {{ if(e.keyCode===13) doSearch(); }});
+            }} catch(e) {{
+                errorDiv.textContent = '地图加载失败: ' + (e.message || '未知错误');
+                errorDiv.style.display = 'block';
+            }}
+        }}
+        setTimeout(function(){{ tryInit(50); }}, 50);
+    }})();
+    </script>
+    </body></html>
+    """
+    st.components.v1.html(map_html, height=510)
 
     st.markdown("##### 📍 村内地点")
     for i in range(0, len(VILLAGE_LOCATIONS), 2):
