@@ -36,6 +36,48 @@ try:
 except Exception:
     AMAP_KEY = os.getenv("AMAP_KEY", "") or DEFAULT_AMAP_KEY
 
+# ====== 导航引导层（微信内无法唤起 App，改为复制 + 提示浏览器打开）======
+# 普通字符串（非 f-string）：内部 JS 花括号原样保留，插入到 f-string 时不再被解析
+NAV_GUIDE_BLOCK = r"""
+<div id="navguide" style="display:none;position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.6);align-items:center;justify-content:center;padding:18px;font-family:sans-serif;">
+  <div style="background:#fff;border-radius:16px;padding:20px;max-width:340px;width:100%;box-shadow:0 8px 30px rgba(0,0,0,.3);">
+    <div style="font-size:18px;font-weight:700;color:#1a73e8;margin-bottom:10px;">📍 在浏览器中打开导航</div>
+    <div style="font-size:14px;color:#444;line-height:1.7;margin-bottom:12px;">微信内无法直接打开高德地图。请<b>复制导航链接</b>，再点微信右上角 <b>· · ·</b> → <b>在浏览器中打开</b>，粘贴链接即可导航。</div>
+    <input id="navguide-url" readonly style="width:100%;box-sizing:border-box;border:1px solid #ddd;border-radius:8px;padding:9px;font-size:12px;color:#555;margin-bottom:12px;" />
+    <div style="display:flex;gap:10px;">
+      <button id="navguide-copy" style="flex:1;padding:11px;background:#1a73e8;color:#fff;border:none;border-radius:22px;font-size:15px;font-weight:600;cursor:pointer;">复制导航链接</button>
+      <button id="navguide-close" style="padding:11px 18px;background:#eee;color:#555;border:none;border-radius:22px;font-size:15px;cursor:pointer;">关闭</button>
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+  var uv = navigator.userAgent || '';
+  var isWx = /MicroMessenger/i.test(uv);
+  var ov = document.getElementById('navguide');
+  var inp = document.getElementById('navguide-url');
+  var copyBtn = document.getElementById('navguide-copy');
+  var closeBtn = document.getElementById('navguide-close');
+  function fallbackCopy(){
+    try { inp.select(); inp.setSelectionRange(0, 99999); document.execCommand('copy'); copyBtn.textContent='✅ 已复制'; }
+    catch(e){ copyBtn.textContent='请长按上方链接复制'; }
+  }
+  if (copyBtn) copyBtn.addEventListener('click', function(){
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(inp.value).then(function(){copyBtn.textContent='✅ 已复制';}, fallbackCopy);
+    } else { fallbackCopy(); }
+  });
+  if (closeBtn) closeBtn.addEventListener('click', function(){ ov.style.display='none'; });
+  if (ov) ov.addEventListener('click', function(e){ if(e.target===ov) ov.style.display='none'; });
+  window.__openNav = function(url){
+    if(!isWx || !ov || !inp){ window.open(url,'_blank'); return; }
+    inp.value = url;
+    ov.style.display='flex';
+  };
+})();
+</script>
+"""
+
 # ====== 页面配置 ======
 st.set_page_config(
     page_title=f"{VILLAGE_NAME}便民政策AI助手",
@@ -492,13 +534,13 @@ with tab_map:
                         }},
                     }});
                     marker.on('click', function() {{
-                        // callnative=0：强制走网页版导航，微信内置浏览器也能打开（默认唤起App会被微信拦截）
-                        var navUrl = 'https://uri.amap.com/navigation?from={center_lng},{center_lat},'+encodeURIComponent('{VILLAGE_NAME}')+'&to='+loc.lng+','+loc.lat+','+encodeURIComponent(loc.name)+'&mode=car&coordinate=gaode&callnative=0&src=liying';
+                        // 不带 callnative：浏览器打开时可唤起高德 App；微信内由引导层接管
+                        var navUrl = 'https://uri.amap.com/navigation?from={center_lng},{center_lat},'+encodeURIComponent('{VILLAGE_NAME}')+'&to='+loc.lng+','+loc.lat+','+encodeURIComponent(loc.name)+'&mode=car&coordinate=gaode&src=liying';
                         var info = new AMap.InfoWindow({{
                             content: '<div style="padding:10px;font-size:14px;line-height:1.6;max-width:220px;">'+
                                 '<div style="font-size:18px;font-weight:700;color:#222;margin-bottom:4px;">'+loc.name+'</div>'+
                                 '<div style="color:#666;font-size:13px;margin-bottom:10px;">'+loc.desc+'</div>'+
-                                '<a href="'+navUrl+'" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;cursor:pointer;">📍 导航到这里</a>'+
+                                '<a href="javascript:void(0)" onclick="__openNav(\\''+navUrl+'\\')" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;cursor:pointer;">📍 导航到这里</a>'+
                                 '</div>',
                             offset: new AMap.Pixel(0, -28),
                         }});
@@ -529,43 +571,41 @@ with tab_map:
                         map.setZoom(18);
                         return;
                     }}
-                    // 全国范围兴趣点搜索：先地理编码拿城市，再用 PlaceSearch 搜任意地点
-                    AMap.plugin(['AMap.Geocoder', 'AMap.PlaceSearch'], function() {{
-                        var geocoder = new AMap.Geocoder({{}});
-                        geocoder.getLocation(keyword, function(status, result) {{
-                            var city = '全国';
-                            if (status === 'complete' && result.geocodes.length) {{
-                                city = result.geocodes[0].getCity() || result.geocodes[0].getAddressComponent().city || '全国';
+                    // 全国范围兴趣点搜索：PlaceSearch 直接全国搜（city='全国'），不先用 Geocoder 推断城市
+                    // 高德 PlaceSearch 在 city='全国' 时按关键词全国检索，能搜到外地地点
+                    AMap.plugin(['AMap.PlaceSearch', 'AMap.Geocoder'], function() {{
+                        var placeSearch = new AMap.PlaceSearch({{city: '全国', pageSize: 5, extensions: 'base'}});
+                        placeSearch.search(keyword, function(st, rs) {{
+                            var pois = (rs && rs.poiList && rs.poiList.pois) || [];
+                            if (st === 'complete' && pois.length) {{
+                                var poi = pois[0];
+                                map.setCenter(poi.location);
+                                map.setZoom(16);
+                                map.add(new AMap.Marker({{position: poi.location, title: poi.name}}));
+                                var navU = 'https://uri.amap.com/navigation?from={center_lng},{center_lat},'+encodeURIComponent('{VILLAGE_NAME}')+'&to='+poi.location.lng+','+poi.location.lat+','+encodeURIComponent(poi.name)+'&mode=car&coordinate=gaode&src=liying';
+                                var info = new AMap.InfoWindow({{
+                                    content: '<div style="padding:10px;font-size:14px;line-height:1.6;max-width:220px;">'+
+                                        '<div style="font-size:16px;font-weight:700;color:#222;margin-bottom:4px;">'+poi.name+'</div>'+
+                                        '<div style="color:#666;font-size:12px;margin-bottom:10px;">'+(poi.address||'')+'</div>'+
+                                        '<a href="javascript:void(0)" onclick="__openNav(\\''+navU+'\\')" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;">📍 导航到这里</a>'+
+                                        '</div>',
+                                    offset: new AMap.Pixel(0, -28),
+                                }});
+                                info.open(map, poi.location);
+                            }} else {{
+                                // POI 无结果时回退地理编码（可搜行政区/街道/门牌等）
+                                var geocoder = new AMap.Geocoder({{}});
+                                geocoder.getLocation(keyword, function(gs, gr) {{
+                                    if (gs === 'complete' && gr.geocodes.length) {{
+                                        var lnglat = gr.geocodes[0].getLocation();
+                                        map.setCenter(lnglat);
+                                        map.setZoom(16);
+                                        map.add(new AMap.Marker({{position: lnglat, title: keyword}}));
+                                    }} else {{
+                                        alert('未找到 "'+keyword+'" 相关位置，试试更具体的名称');
+                                    }}
+                                }});
                             }}
-                            var placeSearch = new AMap.PlaceSearch({{city: city, pageSize: 5, extensions: 'base'}});
-                            placeSearch.search(keyword, function(st, rs) {{
-                                var pois = (rs && rs.poiList && rs.poiList.pois) || [];
-                                if (st === 'complete' && pois.length) {{
-                                    var poi = pois[0];
-                                    map.setCenter(poi.location);
-                                    map.setZoom(16);
-                                    var marker = new AMap.Marker({{position: poi.location, title: poi.name}});
-                                    map.add(marker);
-                                    var navU = 'https://uri.amap.com/navigation?from={center_lng},{center_lat},'+encodeURIComponent('{VILLAGE_NAME}')+'&to='+poi.location.lng+','+poi.location.lat+','+encodeURIComponent(poi.name)+'&mode=car&coordinate=gaode&callnative=0&src=liying';
-                                    var info = new AMap.InfoWindow({{
-                                        content: '<div style="padding:10px;font-size:14px;line-height:1.6;max-width:220px;">'+
-                                            '<div style="font-size:16px;font-weight:700;color:#222;margin-bottom:4px;">'+poi.name+'</div>'+
-                                            '<div style="color:#666;font-size:12px;margin-bottom:10px;">'+(poi.address||'')+'</div>'+
-                                            '<a href="'+navU+'" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;">📍 导航到这里</a>'+
-                                            '</div>',
-                                        offset: new AMap.Pixel(0, -28),
-                                    }});
-                                    info.open(map, poi.location);
-                                }} else if (status === 'complete' && result.geocodes.length) {{
-                                    // 地点搜索无结果时回退到地理编码
-                                    var lnglat = result.geocodes[0].getLocation();
-                                    map.setCenter(lnglat);
-                                    map.setZoom(16);
-                                    map.add(new AMap.Marker({{position: lnglat, title: keyword}}));
-                                }} else {{
-                                    alert('未找到 "'+keyword+'" 相关位置');
-                                }}
-                            }});
                         }});
                     }});
                 }}
@@ -585,35 +625,32 @@ with tab_map:
         }}, 200);
     }})();
     </script>
+    {NAV_GUIDE_BLOCK}
     </body></html>
     """
     st.components.v1.html(map_html, height=510)
 
     st.markdown("##### 📍 村内地点")
-    for i in range(0, len(VILLAGE_LOCATIONS), 2):
-        cols = st.columns(2)
-        for j in range(2):
-            idx = i + j
-            if idx < len(VILLAGE_LOCATIONS):
-                loc = VILLAGE_LOCATIONS[idx]
-                nav_url = (f"https://uri.amap.com/navigation?from={center_lng},{center_lat},{quote(VILLAGE_NAME, safe='')}"
-                           f"&to={loc['lng']},{loc['lat']},{quote(loc['name'], safe='')}&mode=car&coordinate=gaode&callnative=0&src=liying")
-                nav_url_escaped = nav_url.replace('"', '&quot;')
-                with cols[j]:
-                    st.markdown(f"""
-                    <div style="background:white;border-radius:14px;padding:18px;
-                         box-shadow:0 2px 10px rgba(0,0,0,0.08);margin-bottom:12px;">
-                      <div style="font-size:40px;margin-bottom:6px;">{loc.get('icon', '📍')}</div>
-                      <div style="font-size:22px;font-weight:700;color:#222;margin-bottom:4px;">{loc['name']}</div>
-                      <div style="font-size:15px;color:#666;line-height:1.6;margin-bottom:12px;">{loc['desc']}</div>
-                      <a href="{nav_url_escaped}" target="_blank" rel="noopener noreferrer"
-                         style="display:block;text-align:center;padding:12px 24px;background:#1a73e8;
-                                color:white;border-radius:25px;font-size:17px;font-weight:600;
-                                text-decoration:none;">📍 导航到这里</a>
-                    </div>
-                    """, unsafe_allow_html=True)
+    # 卡片放进组件渲染：st.markdown 注入的 <script> 会被 sanitize 不执行，
+    # 用 components.html 才能在卡片 iframe 内注入引导层脚本
+    cards_html = '<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px;font-family:sans-serif;">'
+    for loc in VILLAGE_LOCATIONS:
+        nav_url = (f"https://uri.amap.com/navigation?from={center_lng},{center_lat},{quote(VILLAGE_NAME, safe='')}"
+                   f"&to={loc['lng']},{loc['lat']},{quote(loc['name'], safe='')}&mode=car&coordinate=gaode&src=liying")
+        cards_html += (
+            '<div style="background:white;border-radius:14px;padding:16px;box-shadow:0 2px 10px rgba(0,0,0,0.08);">'
+            f'<div style="font-size:36px;margin-bottom:6px;">{loc.get("icon", "📍")}</div>'
+            f'<div style="font-size:20px;font-weight:700;color:#222;margin-bottom:4px;">{loc["name"]}</div>'
+            f'<div style="font-size:14px;color:#666;line-height:1.6;margin-bottom:10px;">{loc["desc"]}</div>'
+            f'<a href="javascript:void(0)" onclick="__openNav(\'{nav_url}\')" '
+            'style="display:block;text-align:center;padding:11px 20px;background:#1a73e8;'
+            'color:white;border-radius:25px;font-size:16px;font-weight:600;text-decoration:none;cursor:pointer;">📍 导航到这里</a>'
+            '</div>'
+        )
+    cards_html += '</div>' + NAV_GUIDE_BLOCK
+    st.components.v1.html(cards_html, height=560)
 
-    st.info("📱 点击导航按钮将打开高德地图（手机端）或高德地图网页版（电脑端）。")
+    st.info("📱 点击导航按钮：手机/电脑浏览器可直接唤起高德地图；微信内会提示复制链接后在浏览器打开。")
 
 st.markdown("---")
 st.markdown(f"""
