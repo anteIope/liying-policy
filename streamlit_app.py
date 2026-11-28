@@ -303,70 +303,12 @@ with tab_qa:
     qq_cols = st.columns(len(QUICK_QUESTIONS))
     for i, q in enumerate(QUICK_QUESTIONS):
         if qq_cols[i].button(q, key=f"qq_{i}", use_container_width=True):
-            # 直接把问题写入 chat_input 的 key，触发一次 rerun 后走统一回答流程
             st.session_state["user_input"] = q
             st.rerun()
 
-    for msg in st.session_state.messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            if msg.get("sources"):
-                st.info(f"📄 **参考文件：** {'、'.join(msg['sources'])}")
-
-    if prompt := st.chat_input("输入您的问题，如：医保怎么报销？", key="user_input"):
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.markdown(prompt)
-
-        with st.chat_message("assistant"):
-            with st.status("🔍 正在查询政策文件...", expanded=False) as status:
-                context, sources = cached_retrieve(prompt)
-                status.update(label="📚 检索完成，正在生成回答", state="complete")
-
-            if context:
-                history = get_history_text()
-                user_message = f"对话历史：\n{history}\n\n村民问题：{prompt}" if history else prompt
-                system_prompt = SYSTEM_PROMPT.format(context=context)
-                answer = st.write_stream(call_llm_stream(system_prompt, user_message))
-                answer = answer.strip() if answer else "抱歉，暂时无法生成回答，请稍后重试。"
-            else:
-                answer = "抱歉，本村当前政策文件中没有找到相关信息，请咨询村委会工作人员。"
-                st.markdown(answer)
-
-            if sources:
-                st.info(f"📄 **参考文件：** {'、'.join(sources)}")
-
-        st.session_state.messages.append({"role": "assistant", "content": answer, "sources": sources})
-
-        # 回答落到 DOM 后，把主页面滚动到最底部，用户直接看到最新回复
-        st.components.v1.html(
-            """
-            <script>
-              (function () {
-                function scrollToBottom() {
-                  var w = window;
-                  // 逐层向上找能滚动的 window（组件 iframe -> 主 app iframe -> 顶层）
-                  for (var i = 0; i < 5 && w; i++) {
-                    try {
-                      var d = w.document;
-                      if (d && d.scrollingElement) {
-                        d.scrollingElement.scrollTop = d.scrollingElement.scrollHeight;
-                      }
-                      w.scrollTo(0, 999999);
-                    } catch (e) {}
-                    w = w.parent;
-                  }
-                }
-                // 流式内容渲染有延迟，多次滚动确保落在最后
-                [0, 120, 400, 900].forEach(function (ms) { setTimeout(scrollToBottom, ms); });
-              })();
-            </script>
-            """,
-            height=0,
-        )
-
+    # 辅助控件放在输入栏之前，避免把固定输入栏顶下去
     if st.session_state.messages and st.button("🗑️ 清空对话", type="secondary", use_container_width=True):
-        st.session_state.messages = [{"role": "assistant", "content": f"对话已清空，有什么政策问题尽管问我！"}]
+        st.session_state.messages = [{"role": "assistant", "content": "对话已清空，有什么政策问题尽管问我！"}]
         st.cache_data.clear()
         st.rerun()
 
@@ -382,13 +324,82 @@ with tab_qa:
             rebuild_vectorstore()
             st.cache_data.clear()
             st.success(f"✅ 成功上传 {n} 个文件，知识库将在下次提问时更新！")
-
         if POLICIES_DIR.exists():
             files = sorted(POLICIES_DIR.glob("*.txt")) + sorted(POLICIES_DIR.glob("*.md"))
             if files:
                 st.markdown("**📄 已有政策文件：** " + ", ".join(f"`{f.name}`" for f in files))
             else:
                 st.info("📭 暂无政策文件")
+
+    # 对话区：独立滚动容器；输入栏 st.chat_input 在容器之外，始终固定在底部
+    chat_container = st.container(height=520)
+    with chat_container:
+        for msg in st.session_state.messages:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                if msg.get("sources"):
+                    st.info(f"📄 **参考文件：** {'、'.join(msg['sources'])}")
+
+    if prompt := st.chat_input("输入您的问题，如：医保怎么报销？", key="user_input"):
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        # 本轮消息也渲染进同一个滚动容器，保持对话连贯
+        with chat_container:
+            with st.chat_message("user"):
+                st.markdown(prompt)
+            with st.chat_message("assistant"):
+                with st.status("🔍 正在查询政策文件...", expanded=False) as status:
+                    context, sources = cached_retrieve(prompt)
+                    status.update(label="📚 检索完成，正在生成回答", state="complete")
+                if context:
+                    history = get_history_text()
+                    user_message = f"对话历史：\n{history}\n\n村民问题：{prompt}" if history else prompt
+                    system_prompt = SYSTEM_PROMPT.format(context=context)
+                    answer = st.write_stream(call_llm_stream(system_prompt, user_message))
+                    answer = answer.strip() if answer else "抱歉，暂时无法生成回答，请稍后重试。"
+                else:
+                    answer = "抱歉，本村当前政策文件中没有找到相关信息，请咨询村委会工作人员。"
+                    st.markdown(answer)
+                if sources:
+                    st.info(f"📄 **参考文件：** {'、'.join(sources)}")
+        st.session_state.messages.append({"role": "assistant", "content": answer, "sources": sources})
+
+    # 自适应高度（视口-200px）+ 新消息后滚到对话区底部
+    st.components.v1.html(
+        """
+        <script>
+        (function () {
+          function apply() {
+            var w = window;
+            for (var i = 0; i < 4 && w; i++) {
+              try { if (w.document && w.document.querySelector('[data-testid="stChatMessage"]')) break; } catch (e) {}
+              w = w.parent;
+              if (!w) return false;
+            }
+            var doc = w.document;
+            var msgs = doc.querySelectorAll('[data-testid="stChatMessage"]');
+            if (!msgs.length) return false;
+            var el = msgs[msgs.length - 1];
+            while (el && el !== doc.body) {
+              var oy = '';
+              try { oy = w.getComputedStyle(el).overflowY; } catch (e) {}
+              if (oy === 'auto' || oy === 'scroll') {
+                var vh = w.innerHeight || 800;
+                el.style.setProperty('height', Math.max(280, vh - 200) + 'px', 'important');
+                el.scrollTop = el.scrollHeight;
+                return true;
+              }
+              el = el.parentElement;
+            }
+            return false;
+          }
+          var n = 0, timer = setInterval(function () {
+            if (apply() || ++n > 25) clearInterval(timer);
+          }, 120);
+        })();
+        </script>
+        """,
+        height=0,
+    )
 
 # ====================================================================
 #  标签页3: 地图导览（修复：静态图 + URI 导航，不用 iframe）
@@ -481,12 +492,13 @@ with tab_map:
                         }},
                     }});
                     marker.on('click', function() {{
-                        var navUrl = 'https://uri.amap.com/navigation?from={center_lng},{center_lat},'+encodeURIComponent('{VILLAGE_NAME}')+'&to='+loc.lng+','+loc.lat+','+encodeURIComponent(loc.name)+'&mode=car&coordinate=gaode';
+                        // callnative=0：强制走网页版导航，微信内置浏览器也能打开（默认唤起App会被微信拦截）
+                        var navUrl = 'https://uri.amap.com/navigation?from={center_lng},{center_lat},'+encodeURIComponent('{VILLAGE_NAME}')+'&to='+loc.lng+','+loc.lat+','+encodeURIComponent(loc.name)+'&mode=car&coordinate=gaode&callnative=0&src=liying';
                         var info = new AMap.InfoWindow({{
                             content: '<div style="padding:10px;font-size:14px;line-height:1.6;max-width:220px;">'+
                                 '<div style="font-size:18px;font-weight:700;color:#222;margin-bottom:4px;">'+loc.name+'</div>'+
                                 '<div style="color:#666;font-size:13px;margin-bottom:10px;">'+loc.desc+'</div>'+
-                                '<a onclick="try{{window.top.location.href=\\''+navUrl+'\\';}}catch(e){{window.location.href=\\''+navUrl+'\\';}}return false;" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;cursor:pointer;">📍 导航到这里</a>'+
+                                '<a href="'+navUrl+'" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;cursor:pointer;">📍 导航到这里</a>'+
                                 '</div>',
                             offset: new AMap.Pixel(0, -28),
                         }});
@@ -517,17 +529,43 @@ with tab_map:
                         map.setZoom(18);
                         return;
                     }}
-                    AMap.plugin('AMap.Geocoder', function() {{
-                        var geocoder = new AMap.Geocoder({{city:'镇平县',radius:1000}});
+                    // 全国范围兴趣点搜索：先地理编码拿城市，再用 PlaceSearch 搜任意地点
+                    AMap.plugin(['AMap.Geocoder', 'AMap.PlaceSearch'], function() {{
+                        var geocoder = new AMap.Geocoder({{}});
                         geocoder.getLocation(keyword, function(status, result) {{
+                            var city = '全国';
                             if (status === 'complete' && result.geocodes.length) {{
-                                var lnglat = result.geocodes[0].getLocation();
-                                map.setCenter(lnglat);
-                                map.setZoom(17);
-                                new AMap.Marker({{position:lnglat,title:keyword}});
-                            }} else {{
-                                alert('未找到 "'+keyword+'" 相关位置');
+                                city = result.geocodes[0].getCity() || result.geocodes[0].getAddressComponent().city || '全国';
                             }}
+                            var placeSearch = new AMap.PlaceSearch({{city: city, pageSize: 5, extensions: 'base'}});
+                            placeSearch.search(keyword, function(st, rs) {{
+                                var pois = (rs && rs.poiList && rs.poiList.pois) || [];
+                                if (st === 'complete' && pois.length) {{
+                                    var poi = pois[0];
+                                    map.setCenter(poi.location);
+                                    map.setZoom(16);
+                                    var marker = new AMap.Marker({{position: poi.location, title: poi.name}});
+                                    map.add(marker);
+                                    var navU = 'https://uri.amap.com/navigation?from={center_lng},{center_lat},'+encodeURIComponent('{VILLAGE_NAME}')+'&to='+poi.location.lng+','+poi.location.lat+','+encodeURIComponent(poi.name)+'&mode=car&coordinate=gaode&callnative=0&src=liying';
+                                    var info = new AMap.InfoWindow({{
+                                        content: '<div style="padding:10px;font-size:14px;line-height:1.6;max-width:220px;">'+
+                                            '<div style="font-size:16px;font-weight:700;color:#222;margin-bottom:4px;">'+poi.name+'</div>'+
+                                            '<div style="color:#666;font-size:12px;margin-bottom:10px;">'+(poi.address||'')+'</div>'+
+                                            '<a href="'+navU+'" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;">📍 导航到这里</a>'+
+                                            '</div>',
+                                        offset: new AMap.Pixel(0, -28),
+                                    }});
+                                    info.open(map, poi.location);
+                                }} else if (status === 'complete' && result.geocodes.length) {{
+                                    // 地点搜索无结果时回退到地理编码
+                                    var lnglat = result.geocodes[0].getLocation();
+                                    map.setCenter(lnglat);
+                                    map.setZoom(16);
+                                    map.add(new AMap.Marker({{position: lnglat, title: keyword}}));
+                                }} else {{
+                                    alert('未找到 "'+keyword+'" 相关位置');
+                                }}
+                            }});
                         }});
                     }});
                 }}
@@ -559,7 +597,7 @@ with tab_map:
             if idx < len(VILLAGE_LOCATIONS):
                 loc = VILLAGE_LOCATIONS[idx]
                 nav_url = (f"https://uri.amap.com/navigation?from={center_lng},{center_lat},{quote(VILLAGE_NAME, safe='')}"
-                           f"&to={loc['lng']},{loc['lat']},{quote(loc['name'], safe='')}&mode=car&coordinate=gaode")
+                           f"&to={loc['lng']},{loc['lat']},{quote(loc['name'], safe='')}&mode=car&coordinate=gaode&callnative=0&src=liying")
                 nav_url_escaped = nav_url.replace('"', '&quot;')
                 with cols[j]:
                     st.markdown(f"""
