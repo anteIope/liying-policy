@@ -435,22 +435,12 @@ with tab_map:
     <script>
     (function() {{
         var errorDiv = document.getElementById('map_error');
-        function tryInit(times) {{
-            if (typeof AMap === 'undefined') {{
-                errorDiv.textContent = '地图API加载失败，请刷新页面';
-                errorDiv.style.display = 'block';
-                return;
-            }}
+        function tryInit() {{
+            // 地图位于第3个标签页，未激活时容器隐藏(offsetHeight=0)。
+            // 此处不报错、不放弃，返回 false 让外层持续轮询，等标签页激活后再初始化。
+            if (typeof AMap === 'undefined') return false;
             var container = document.getElementById('map_container');
-            if (!container || container.offsetHeight < 10) {{
-                if (times > 0) {{
-                    setTimeout(function(){{ tryInit(times - 1); }}, 100);
-                }} else {{
-                    errorDiv.textContent = '地图容器尺寸异常，请刷新页面';
-                    errorDiv.style.display = 'block';
-                }}
-                return;
-            }}
+            if (!container || container.offsetHeight < 10) return false;
             try {{
                 var locs = [
                     {{"name":"李营村委会","desc":"村委办公地点，办理盖章、证明、申请等各类村级事务","lat":33.063842,"lng":112.165433,"icon":"🏛️"}},
@@ -496,7 +486,7 @@ with tab_map:
                             content: '<div style="padding:10px;font-size:14px;line-height:1.6;max-width:220px;">'+
                                 '<div style="font-size:18px;font-weight:700;color:#222;margin-bottom:4px;">'+loc.name+'</div>'+
                                 '<div style="color:#666;font-size:13px;margin-bottom:10px;">'+loc.desc+'</div>'+
-                                '<a href="'+navUrl+'" target="_blank" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;cursor:pointer;">📍 导航到这里</a>'+
+                                '<a onclick="try{{window.top.location.href=\\''+navUrl+'\\';}}catch(e){{window.location.href=\\''+navUrl+'\\';}}return false;" style="display:inline-block;padding:8px 20px;background:#1a73e8;color:#fff;border-radius:20px;text-decoration:none;font-size:14px;font-weight:600;cursor:pointer;">📍 导航到这里</a>'+
                                 '</div>',
                             offset: new AMap.Pixel(0, -28),
                         }});
@@ -543,12 +533,18 @@ with tab_map:
                 }}
                 searchBtn.addEventListener('click', doSearch);
                 searchInput.addEventListener('keydown', function(e) {{ if(e.keyCode===13) doSearch(); }});
+                return true;
             }} catch(e) {{
                 errorDiv.textContent = '地图加载失败: ' + (e.message || '未知错误');
                 errorDiv.style.display = 'block';
+                return true;
             }}
         }}
-        setTimeout(function(){{ tryInit(50); }}, 50);
+        // 持续轮询：地图 tab 未激活时容器隐藏，等它可见（offsetHeight>=10）再初始化。
+        // 初始化成功后 clearInterval 停止；不再 5 秒放弃，避免点开 tab 时早已失败。
+        var mapTimer = setInterval(function() {{
+            if (tryInit()) {{ clearInterval(mapTimer); }}
+        }}, 200);
     }})();
     </script>
     </body></html>
